@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "cutory-edit": {
+      "type": "stdio",
+      "command": "C:\\Users\\Pro\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Roaming\\uv\\python\\cpython-3.12.15-windows-x86_64-none\\python.exe",
+      "args": [
+        "-c",
+        "import site,sys;r=r'C:\\Users\\Pro\\Documents\\Codex\\2026-10-22\\ai-vlog-editor-https-github-com';site.addsitedir(r+r'\\.venv\\Lib\\site-packages');sys.path.insert(0,r);from backend.app.mcp.edit_server import main;main()"
+      ],
+      "env": {
+        "CUTORY_EDIT_TOOLS_BASE_URL": "http://127.0.0.1:8000"
+      }
+    }
+  }
+}
