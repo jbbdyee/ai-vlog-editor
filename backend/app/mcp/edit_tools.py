@@ -3,19 +3,25 @@
 Every tool talks to the running Cutory server over HTTP (the same doors the app's
 buttons use), so the server stays the only writer and nothing here opens the DB.
 44-1 tools only read: no paid Claude call and no saved change can start from here.
+44-2 cut_clip makes a check clip in a temp folder (the project is not changed).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
+import time
 from typing import Any
 
 import httpx
+
+from backend.app.mcp.edit_clips import ClipError, FfmpegClips, Loudness, new_run_folder, sound_notes, work_dir_from_environment
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 BASE_URL_ENV = "CUTORY_EDIT_TOOLS_BASE_URL"
 MAX_PHOTO_CUTS = 30
 MAX_PHOTOS_PER_CUT = 3
+MAX_CLIP_CUTS = 20
 
 
 class EditToolError(RuntimeError):
@@ -34,8 +40,10 @@ def base_url_from_environment(environment: dict[str, str] | None = None) -> str:
 
 
 class CutoryEditTools:
-    def __init__(self, client: httpx.Client) -> None:
+    def __init__(self, client: httpx.Client, clips: FfmpegClips | None = None, work_dir: Path | None = None) -> None:
         self._client = client
+        self._clips = clips or FfmpegClips()
+        self._work_dir = work_dir or work_dir_from_environment()
 
     # ---- HTTP -------------------------------------------------------------
     def _get(self, path: str, **params: Any) -> Any:
@@ -125,14 +133,9 @@ class CutoryEditTools:
         if len(cut_numbers) > MAX_PHOTO_CUTS:
             raise EditToolError(f"한 번에 컷 {MAX_PHOTO_CUTS}개까지 볼 수 있습니다. 나눠서 불러 주세요.")
         per_cut = max(1, min(MAX_PHOTOS_PER_CUT, int(per_cut)))
-        room = self._json(f"/projects/{project_id}/chat-edit")
-        by_number = {cut["number"]: cut for cut in room.get("cuts", [])}
-        missing = [number for number in cut_numbers if number not in by_number]
-        if missing:
-            raise EditToolError(f"없는 컷 번호: {missing}. 컷은 1~{len(by_number)}번입니다.")
         result: list[Photo | str] = []
-        for number in cut_numbers:
-            cut = by_number[number]
+        for cut in self._cuts_by_number(project_id, cut_numbers):
+            number = cut["number"]
             result.append(_cut_line(cut, None))
             for at in _photo_moments(float(cut["start_seconds"]), float(cut["end_seconds"]), per_cut):
                 response = self._get(
@@ -141,7 +144,74 @@ class CutoryEditTools:
                 result.append(Photo(label=f"{number}번 컷 · 원본 {at:.1f}초", data=response.content))
         return result
 
+    def cut_clip(self, project_id: str, cut_numbers: list[int], photos_per_cut: int = 1) -> list[Photo | str]:
+        """Join the chosen cuts into one 720p clip, then report each cut's loudness and photos from the clip."""
+        if not cut_numbers:
+            raise EditToolError("만들 컷 번호를 하나 이상 주세요.")
+        if len(cut_numbers) > MAX_CLIP_CUTS:
+            raise EditToolError(f"한 번에 컷 {MAX_CLIP_CUTS}개까지 만들 수 있습니다. 나눠서 불러 주세요.")
+        photos_per_cut = max(0, min(MAX_PHOTOS_PER_CUT, int(photos_per_cut)))
+        cuts = self._cuts_by_number(project_id, cut_numbers)
+        began = time.monotonic()
+        folder = new_run_folder(self._work_dir, project_id)
+        where: dict[str, tuple[str, str]] = {}
+        parts: list[Path] = []
+        lengths = [float(cut["end_seconds"]) - float(cut["start_seconds"]) for cut in cuts]
+        try:
+            for index, cut in enumerate(cuts):
+                source = str(cut["source_video_id"])
+                if source not in where:
+                    where[source] = self._source_url(project_id, source)
+                part = folder / f"cut{index + 1:02d}_{cut['number']}.mp4"
+                self._clips.cut(where[source][0], float(cut["start_seconds"]), lengths[index], part)
+                parts.append(part)
+            clip = folder / "check.mp4"
+            self._clips.join(parts, clip)
+            loud = [self._clips.loudness(part) for part in parts]
+            starts = [sum(lengths[:index]) for index in range(len(cuts))]
+            lines = []
+            for cut, start, length, value, note in zip(cuts, starts, lengths, loud, sound_notes(loud)):
+                lines.append(f"{_cut_line(cut, None)}\n   └ 확인 영상 {_clock(start)}~{_clock(start + length)} · 소리 "
+                             f"{_loud_text(value)}{' · ' + ', '.join(note) if note else ''}")
+            photos: list[Photo | str] = []
+            for cut, part, start, length in zip(cuts, parts, starts, lengths):
+                for moment in (_photo_moments(0.0, length, photos_per_cut) if photos_per_cut else []):
+                    moment = min(moment, max(0.0, length - 0.05))
+                    photos.append(Photo(label=f"{cut['number']}번 컷 · 확인 영상 {_clock(start + moment)}",
+                                        data=self._clips.photo(part, moment)))
+        except ClipError as error:
+            raise EditToolError(f"확인 영상을 만들지 못했습니다: {error} (폴더 {folder})") from error
+        took = time.monotonic() - began
+        head = [f"확인 영상: {clip} (컷 {len(cuts)}개 · {_clock(sum(lengths))} · 만드는 데 {took:.1f}초)",
+                "이 영상은 임시 폴더에만 있고 편집안은 바뀌지 않았습니다."]
+        slow = sum(1 for _, kind in where.values() if kind == "원본")
+        if slow:
+            head.append(f"720p 미리보기가 없어 원본에서 잘라 온 파일 {slow}개(느림).")
+        table = "번호 | 영상 안 시각 | 길이 | 원본 파일 구간 | 점수 | 대사 | 화면 | 효과"
+        return ["\n".join(head + [table] + lines), *photos]
+
     # ---- helpers ----------------------------------------------------------
+    def _cuts_by_number(self, project_id: str, cut_numbers: list[int]) -> list[dict[str, Any]]:
+        room = self._json(f"/projects/{project_id}/chat-edit")
+        by_number = {cut["number"]: cut for cut in room.get("cuts", [])}
+        missing = [number for number in cut_numbers if number not in by_number]
+        if missing:
+            raise EditToolError(f"없는 컷 번호: {missing}. 컷은 1~{len(by_number)}번입니다.")
+        return [by_number[number] for number in cut_numbers]
+
+    def _source_url(self, project_id: str, source_id: str) -> tuple[str, str]:
+        """The light 720p preview when it is made, otherwise the original (both from the server)."""
+        for path, kind in ((f"/projects/{project_id}/sources/{source_id}/preview", "미리보기"),
+                           (f"/projects/{project_id}/sources/{source_id}/media", "원본")):
+            try:
+                with self._client.stream("GET", path) as response:
+                    ok = response.status_code == 200
+            except httpx.HTTPError as error:
+                raise EditToolError(f"Cutory 서버({self._client.base_url})에 닿지 않습니다.") from error
+            if ok:
+                return str(self._client.base_url.join(path)), kind
+        raise EditToolError(f"원본 영상 {source_id}을(를) 서버에서 열 수 없습니다.")
+
     def _pick_scores(self, project_id: str) -> dict[str, int]:
         try:
             picked = self._json(f"/projects/{project_id}/scene-pick").get("picked") or {}
@@ -163,6 +233,12 @@ def _photo_moments(start: float, end: float, count: int) -> list[float]:
     if count == 2:
         return [start + length / 3, start + length * 2 / 3]
     return [start + min(0.3, length / 4), start + length / 2, max(start, end - min(0.3, length / 4))]
+
+
+def _loud_text(value: Loudness) -> str:
+    if value.mean_db is None:
+        return "없음"
+    return f"평균 {value.mean_db:.0f}dB · 가장 큰 {value.max_db:.0f}dB"
 
 
 def _cut_line(cut: dict[str, Any], score: int | None) -> str:

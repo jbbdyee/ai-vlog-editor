@@ -1,13 +1,17 @@
+from pathlib import Path
+import tempfile
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 import httpx
 from mcp import Client
 
 from backend.app.mcp.edit_server import create_edit_server
-from backend.app.mcp.edit_tools import CutoryEditTools, EditToolError
+from backend.app.mcp.edit_clips import ClipError, Loudness, sound_notes
+from backend.app.mcp.edit_tools import CutoryEditTools, EditToolError, Photo
 
 PROJECT = "4b486812-7f08-4985-8b0a-4cb6dc85aae4"
 SOURCE = "1642ca47-0395-4d40-bcc0-3887706dcbd2"
+NO_PREVIEW = "f46694d0-7be5-41a5-9825-daec86c968ae"
 JPEG = b"\xff\xd8\xff\xe0fake-jpeg"
 
 ROOM = {
@@ -59,13 +63,44 @@ class FakeCutory:
             return httpx.Response(200, json=ROOM)
         if path == f"/projects/{PROJECT}/scene-pick":
             return httpx.Response(200, json=PICK)
+        if path in (f"/projects/{PROJECT}/sources/{SOURCE}/preview", f"/projects/{PROJECT}/sources/{NO_PREVIEW}/media"):
+            return httpx.Response(200, content=b"video")
         if path == f"/projects/{PROJECT}/sources/{SOURCE}/thumb":
             return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
         return httpx.Response(404)
 
 
-def _tools(fake: FakeCutory) -> CutoryEditTools:
-    return CutoryEditTools(httpx.Client(base_url="http://cutory.test", transport=httpx.MockTransport(fake)))
+class FakeClips:
+    """Stands in for ffmpeg: records what would be cut and writes tiny files."""
+
+    def __init__(self, loud: list[Loudness] | None = None, fail: bool = False) -> None:
+        self.cuts: list[tuple[str, float, float]] = []
+        self.joined: list[str] = []
+        self.photos: list[tuple[str, float]] = []
+        self._loud = list(loud or [])
+        self._fail = fail
+
+    def cut(self, url: str, start: float, length: float, target: Path) -> None:
+        if self._fail:
+            raise ClipError("ffmpeg가 실패했습니다.")
+        self.cuts.append((url, round(start, 2), round(length, 2)))
+        target.write_bytes(b"part")
+
+    def join(self, parts: list[Path], target: Path) -> None:
+        self.joined = [part.name for part in parts]
+        target.write_bytes(b"clip")
+
+    def loudness(self, clip: Path) -> Loudness:
+        return self._loud.pop(0) if self._loud else Loudness(-25.0, -6.0)
+
+    def photo(self, clip: Path, at: float) -> bytes:
+        self.photos.append((clip.name, round(at, 2)))
+        return JPEG
+
+
+def _tools(fake: FakeCutory, clips: FakeClips | None = None, work_dir: Path | None = None) -> CutoryEditTools:
+    return CutoryEditTools(httpx.Client(base_url="http://cutory.test", transport=httpx.MockTransport(fake)),
+                           clips=clips or FakeClips(), work_dir=work_dir)
 
 
 class EditToolsTests(TestCase):
@@ -117,12 +152,67 @@ class EditToolsTests(TestCase):
             tools.list_projects()
 
 
+class CutClipTests(TestCase):
+    def setUp(self) -> None:
+        self._temp = tempfile.TemporaryDirectory()
+        self.work = Path(self._temp.name)
+
+    def tearDown(self) -> None:
+        self._temp.cleanup()
+
+    def test_joins_cuts_in_order_from_previews_and_reports_sound(self) -> None:
+        fake, clips = FakeCutory(), FakeClips([Loudness(-45.0, -20.0), Loudness(-25.0, -0.5)])
+        result = _tools(fake, clips, self.work).cut_clip(PROJECT, [2, 1], photos_per_cut=1)
+        preview = f"http://cutory.test/projects/{PROJECT}/sources/{SOURCE}/preview"
+        self.assertEqual(clips.cuts, [(preview, 20.0, 6.0), (preview, 13.97, 2.5)])  # in the asked order
+        self.assertEqual(clips.joined, ["cut01_2.mp4", "cut02_1.mp4"])
+        text = result[0]
+        self.assertIn("컷 2개 · 00:08.5", text)
+        self.assertIn("편집안은 바뀌지 않았습니다", text)
+        self.assertIn("확인 영상 00:00.0~00:06.0 · 소리 평균 -45dB · 가장 큰 -20dB · 아주 조용함", text)
+        self.assertIn("찢어질 만큼 큼, 앞 컷보다 20dB 큼", text)
+        self.assertEqual([item.label for item in result[1:]], ["2번 컷 · 확인 영상 00:03.0", "1번 컷 · 확인 영상 00:07.2"])
+        self.assertTrue(all(isinstance(item, Photo) for item in result[1:]))
+        files = sorted(path.name for path in self.work.rglob("*") if path.is_file())
+        self.assertEqual(files, ["check.mp4", "cut01_2.mp4", "cut02_1.mp4"])  # everything stays in the temp folder
+        self.assertTrue(all(request.method == "GET" for request in fake.requests))
+
+    def test_falls_back_to_original_when_no_preview(self) -> None:
+        fake, clips = FakeCutory(), FakeClips()
+        cut = dict(ROOM["cuts"][0], source_video_id=NO_PREVIEW)
+        fake_room = dict(ROOM, cuts=[cut])
+        original = FakeCutory.__call__
+
+        def call(self, request):
+            if request.url.path == f"/projects/{PROJECT}/chat-edit":
+                self.requests.append(request)
+                return httpx.Response(200, json=fake_room)
+            return original(self, request)
+        fake.__class__ = type("NoPreviewCutory", (FakeCutory,), {"__call__": call})
+        text = _tools(fake, clips, self.work).cut_clip(PROJECT, [1], photos_per_cut=0)[0]
+        self.assertEqual(clips.cuts[0][0], f"http://cutory.test/projects/{PROJECT}/sources/{NO_PREVIEW}/media")
+        self.assertIn("원본에서 잘라 온 파일 1개", text)
+
+    def test_limits_and_ffmpeg_failure(self) -> None:
+        tools = _tools(FakeCutory(), FakeClips(fail=True), self.work)
+        with self.assertRaisesRegex(EditToolError, "20개까지"):
+            tools.cut_clip(PROJECT, list(range(1, 22)))
+        with self.assertRaisesRegex(EditToolError, "없는 컷 번호"):
+            tools.cut_clip(PROJECT, [5])
+        with self.assertRaisesRegex(EditToolError, "확인 영상을 만들지 못했습니다"):
+            tools.cut_clip(PROJECT, [1])
+
+    def test_sound_notes(self) -> None:
+        notes = sound_notes([Loudness(None, None), Loudness(-30.0, -10.0), Loudness(-18.0, -3.0)])
+        self.assertEqual(notes, [["소리 없음"], [], ["앞 컷보다 12dB 큼"]])
+
+
 class EditServerProtocolTests(IsolatedAsyncioTestCase):
     async def test_tools_exposed_and_photos_are_images(self) -> None:
         server = create_edit_server(_tools(FakeCutory()))
         async with Client(server) as client:
             names = sorted(tool.name for tool in (await client.list_tools()).tools)
-            self.assertEqual(names, ["cut_photos", "edit_plan", "list_projects", "scene_pick_notes", "unused_scenes"])
+            self.assertEqual(names, ["cut_clip", "cut_photos", "edit_plan", "list_projects", "scene_pick_notes", "unused_scenes"])
             result = await client.call_tool("cut_photos", {"project_id": PROJECT, "cut_numbers": [1], "per_cut": 1})
         self.assertFalse(result.is_error)
         kinds = [block.type for block in result.content]
