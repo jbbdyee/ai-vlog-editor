@@ -26,7 +26,7 @@ def create_edit_server(tools: CutoryEditTools) -> MCPServer[Any]:
     server = MCPServer(
         EDIT_SERVER_NAME,
         version="0.1",
-        description="Cutory 편집안을 보고(44-1) 확인 영상을 만들어 보는(44-2) 도구. 유료 Claude 호출은 하지 않는다.",
+        description="Cutory 편집안을 보고(44-1) 확인 영상을 만들어 보고(44-2) 고치는(44-3) 도구. 유료 Claude 호출은 하지 않는다.",
         log_level="CRITICAL",
     )
 
@@ -50,6 +50,12 @@ def create_edit_server(tools: CutoryEditTools) -> MCPServer[Any]:
         items = _run(tools.cut_clip, project_id, cut_numbers, photos_per_cut)
         return [Image(data=item.data, format="jpeg") if isinstance(item, Photo) else item for item in items]
 
+    def save_edit(project_id: str, cuts: list[dict[str, Any]], reason: str) -> str:
+        return _run(tools.save_edit, project_id, cuts, reason)
+
+    def undo_edit(project_id: str) -> str:
+        return _run(tools.undo_edit, project_id)
+
     server.add_tool(list_projects, name="list_projects", structured_output=False,
                     description="Cutory 프로젝트 목록(project_id, 이름, 원본 수).")
     server.add_tool(edit_plan, name="edit_plan", structured_output=False,
@@ -68,6 +74,16 @@ def create_edit_server(tools: CutoryEditTools) -> MCPServer[Any]:
                                  "(평균·가장 큰 dB, 소리 없음·아주 조용함·찢어짐·앞 컷과 10dB 넘게 차이 경고)와 "
                                  "그 영상에서 뽑은 사진(가로 640, photos_per_cut 0~3장)을 돌려준다. 한 번에 20컷까지. "
                                  "편집안은 바꾸지 않는다."))
+    server.add_tool(save_edit, name="save_edit", structured_output=False,
+                    description=("새 편집안 전체를 순서대로 저장한다(빼기·순서 바꾸기·자르기·안 쓴 장면 넣기·효과). "
+                                 "cuts의 항목마다 {cut: 지금 컷 번호} 또는 {unused: 안 쓴 장면 번호}, 선택으로 "
+                                 "start/end(원본 파일 안 초), zoom('zoom'|'push'|null), "
+                                 "texts([{kind:'react'|'narr', text(20자까지), at(컷 안 초)}], []=빼기), "
+                                 "sounds([{name:'쿵'|'뿅'|'휙'|'띵'|'띠용'|'찰칵', at}], []=빼기). 효과를 안 주면 그대로 둔다. "
+                                 "목록에 없는 컷은 빠진다. reason에 무엇을 왜 고쳤는지 한 줄. "
+                                 "번호는 저장 직전의 edit_plan 기준. 한 번의 되돌리기로 편집안·효과가 함께 돌아온다. AI 호출 없음."))
+    server.add_tool(undo_edit, name="undo_edit", structured_output=False,
+                    description="마지막 고치기(앱의 ↶와 같음)를 되돌린다. 최근 10번까지.")
     return server
 
 

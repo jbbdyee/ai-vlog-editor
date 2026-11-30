@@ -4,6 +4,7 @@ Every tool talks to the running Cutory server over HTTP (the same doors the app'
 buttons use), so the server stays the only writer and nothing here opens the DB.
 44-1 tools only read: no paid Claude call and no saved change can start from here.
 44-2 cut_clip makes a check clip in a temp folder (the project is not changed).
+44-3 save_edit / undo_edit change the plan through the server (one undo puts it back); no AI call.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from backend.app.services.sound_effects import NAMES as SOUND_NAMES
 from backend.app.mcp.edit_clips import ClipError, FfmpegClips, Loudness, new_run_folder, sound_notes, work_dir_from_environment
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
@@ -22,6 +24,9 @@ BASE_URL_ENV = "CUTORY_EDIT_TOOLS_BASE_URL"
 MAX_PHOTO_CUTS = 30
 MAX_PHOTOS_PER_CUT = 3
 MAX_CLIP_CUTS = 20
+ZOOMS = ("zoom", "push")
+TEXT_KINDS = ("react", "narr")
+EFFECT_PARTS = ("zoom", "texts", "sounds")
 
 
 class EditToolError(RuntimeError):
@@ -61,6 +66,20 @@ class CutoryEditTools:
 
     def _json(self, path: str, **params: Any) -> Any:
         return self._get(path, **params).json()
+
+    def _post(self, path: str, body: dict[str, Any] | None = None) -> Any:
+        try:
+            response = self._client.post(path, json=body or {})
+        except httpx.HTTPError as error:
+            raise EditToolError(f"Cutory 서버({self._client.base_url})에 닿지 않습니다.") from error
+        if response.status_code >= 400:
+            try:
+                detail = response.json().get("detail")
+            except ValueError:
+                detail = None
+            message = detail.get("message") if isinstance(detail, dict) else detail
+            raise EditToolError(f"저장하지 못했습니다 ({response.status_code}): {message or response.text[:300]}")
+        return response.json()
 
     # ---- tools ------------------------------------------------------------
     def list_projects(self) -> str:
@@ -190,6 +209,44 @@ class CutoryEditTools:
         table = "번호 | 영상 안 시각 | 길이 | 원본 파일 구간 | 점수 | 대사 | 화면 | 효과"
         return ["\n".join(head + [table] + lines), *photos]
 
+    def save_edit(self, project_id: str, cuts: list[dict[str, Any]], reason: str) -> str:
+        """Save a whole new plan. Each item names a current cut ({"cut": 5}) or an unused scene ({"unused": 12}),
+        optionally with new source "start"/"end" seconds and effect parts to change."""
+        if not cuts:
+            raise EditToolError("새 편집안의 컷을 하나 이상 주세요.")
+        if not str(reason or "").strip():
+            raise EditToolError("무엇을 왜 고쳤는지 reason에 한 줄로 적어 주세요(되돌리기 목록에 남습니다).")
+        room = self._json(f"/projects/{project_id}/chat-edit")
+        by_cut = {item["number"]: item for item in room.get("cuts", [])}
+        by_unused = {item["number"]: item for item in room.get("unused", [])}
+        clips: list[dict[str, Any]] = []
+        effects: dict[str, dict[str, Any]] = {}
+        for index, item in enumerate(cuts, start=1):
+            if not isinstance(item, dict) or ("cut" in item) == ("unused" in item):
+                raise EditToolError(f"{index}번째 항목: cut(지금 컷 번호)이나 unused(안 쓴 장면 번호) 중 하나만 주세요.")
+            base = by_cut.get(item["cut"]) if "cut" in item else by_unused.get(item["unused"])
+            if base is None:
+                what = f"{item['cut']}번 컷" if "cut" in item else f"안씀{item['unused']}"
+                raise EditToolError(f"{index}번째 항목: {what}이 없습니다. edit_plan·unused_scenes로 번호를 다시 보세요.")
+            start = float(item.get("start", base["start_seconds"]))
+            end = float(item.get("end", base["end_seconds"]))
+            if end <= start:
+                raise EditToolError(f"{index}번째 항목: end({end})가 start({start})보다 커야 합니다.")
+            clips.append({"candidate_id": base["candidate_id"], "start_seconds": start, "end_seconds": end})
+            parts = {part: item[part] for part in EFFECT_PARTS if part in item}
+            if parts:
+                _check_effects(index, parts)
+                effects.setdefault(base["candidate_id"], {}).update(parts)
+        after = self._post(f"/projects/{project_id}/chat-edit/tool-edit",
+                           {"clips": clips, "effects": effects or None, "label": reason})
+        return (f"저장했습니다: 컷 {len(after.get('cuts', []))}개 · 전체 {_clock(after.get('total_seconds', 0.0))} · "
+                f"효과 바꾼 컷 {len(effects)}개. 앱 편집실의 ↶ 또는 undo_edit 한 번으로 이전 편집안과 효과가 돌아옵니다.")
+
+    def undo_edit(self, project_id: str) -> str:
+        after = self._post(f"/projects/{project_id}/chat-edit/undo")
+        return (f"되돌렸습니다: 컷 {len(after.get('cuts', []))}개 · 전체 {_clock(after.get('total_seconds', 0.0))} · "
+                f"더 되돌리기 가능 {after.get('undo_count', 0)}번")
+
     # ---- helpers ----------------------------------------------------------
     def _cuts_by_number(self, project_id: str, cut_numbers: list[int]) -> list[dict[str, Any]]:
         room = self._json(f"/projects/{project_id}/chat-edit")
@@ -233,6 +290,18 @@ def _photo_moments(start: float, end: float, count: int) -> list[float]:
     if count == 2:
         return [start + length / 3, start + length * 2 / 3]
     return [start + min(0.3, length / 4), start + length / 2, max(start, end - min(0.3, length / 4))]
+
+
+def _check_effects(index: int, parts: dict[str, Any]) -> None:
+    zoom = parts.get("zoom")
+    if zoom not in (None, *ZOOMS):
+        raise EditToolError(f"{index}번째 항목: zoom은 'zoom'(확대)·'push'(천천히 줌)·null(빼기) 중 하나입니다.")
+    for text in parts.get("texts") or []:
+        if not isinstance(text, dict) or text.get("kind") not in TEXT_KINDS or not str(text.get("text") or "").strip():
+            raise EditToolError(f"{index}번째 항목: 글자는 {{kind: 'react'|'narr', text, at(컷 안 초)}} 꼴입니다.")
+    for sound in parts.get("sounds") or []:
+        if not isinstance(sound, dict) or sound.get("name") not in SOUND_NAMES:
+            raise EditToolError(f"{index}번째 항목: 효과음 name은 {'·'.join(SOUND_NAMES)} 중 하나입니다.")
 
 
 def _loud_text(value: Loudness) -> str:

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -48,12 +49,20 @@ PICK = {
 
 
 class FakeCutory:
-    def __init__(self) -> None:
+    def __init__(self, refuse: str | None = None) -> None:
         self.requests: list[httpx.Request] = []
+        self.posted: list[tuple[str, dict]] = []
+        self._refuse = refuse
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path
+        if request.method == "POST" and path in (f"/projects/{PROJECT}/chat-edit/tool-edit",
+                                                 f"/projects/{PROJECT}/chat-edit/undo"):
+            self.posted.append((path.rsplit("/", 1)[1], json.loads(request.content or b"{}")))
+            if self._refuse:
+                return httpx.Response(422, json={"detail": {"code": "X", "message": self._refuse}})
+            return httpx.Response(200, json=dict(ROOM, undo_count=4))
         if request.method != "GET":
             return httpx.Response(405)
         if path == "/projects":
@@ -207,12 +216,61 @@ class CutClipTests(TestCase):
         self.assertEqual(notes, [["소리 없음"], [], ["앞 컷보다 12dB 큼"]])
 
 
+class SaveEditTests(TestCase):
+    def test_numbers_become_scenes_and_only_given_effects_are_sent(self) -> None:
+        fake = FakeCutory()
+        text = _tools(fake).save_edit(PROJECT, [
+            {"cut": 2, "start": 21.0, "zoom": None, "sounds": [{"name": "쿵", "at": 0.5}]},
+            {"unused": 1},
+            {"cut": 1, "texts": [{"kind": "narr", "text": "출근 중", "at": 0.3}]},
+        ], "2번 컷 앞을 자르고 안 쓴 장면 추가")
+        self.assertEqual(len(fake.posted), 1)
+        door, body = fake.posted[0]
+        self.assertEqual(door, "tool-edit")
+        self.assertEqual(body["clips"], [
+            {"candidate_id": "c2", "start_seconds": 21.0, "end_seconds": 26.0},
+            {"candidate_id": "c3", "start_seconds": 0.2, "end_seconds": 3.3},
+            {"candidate_id": "c1", "start_seconds": 13.97, "end_seconds": 16.47}])
+        self.assertEqual(body["effects"], {"c2": {"zoom": None, "sounds": [{"name": "쿵", "at": 0.5}]},
+                                           "c1": {"texts": [{"kind": "narr", "text": "출근 중", "at": 0.3}]}})
+        self.assertEqual(body["label"], "2번 컷 앞을 자르고 안 쓴 장면 추가")
+        self.assertIn("저장했습니다", text)
+        self.assertIn("효과 바꾼 컷 2개", text)
+
+    def test_bad_items_are_refused_before_anything_is_sent(self) -> None:
+        fake = FakeCutory()
+        tools = _tools(fake)
+        cases = [
+            ([{"cut": 9}], "reason", "9번 컷이 없습니다"),
+            ([{"cut": 1, "unused": 1}], "reason", "하나만"),
+            ([{"cut": 1, "start": 20, "end": 10}], "reason", "커야 합니다"),
+            ([{"cut": 1, "zoom": "big"}], "reason", "zoom은"),
+            ([{"cut": 1, "sounds": [{"name": "빵", "at": 0}]}], "reason", "효과음 name은"),
+            ([{"cut": 1, "texts": [{"kind": "title", "text": "x"}]}], "reason", "글자는"),
+            ([{"cut": 1}], " ", "reason에"),
+            ([], "reason", "하나 이상"),
+        ]
+        for cuts, reason, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(EditToolError, message):
+                    tools.save_edit(PROJECT, cuts, reason)
+        self.assertEqual(fake.posted, [])
+
+    def test_server_refusal_and_undo(self) -> None:
+        with self.assertRaisesRegex(EditToolError, "저장하지 못했습니다 \\(422\\): 없는 장면"):
+            _tools(FakeCutory(refuse="없는 장면: c9")).save_edit(PROJECT, [{"cut": 1}], "x")
+        fake = FakeCutory()
+        self.assertIn("더 되돌리기 가능 4번", _tools(fake).undo_edit(PROJECT))
+        self.assertEqual(fake.posted, [("undo", {})])
+
+
 class EditServerProtocolTests(IsolatedAsyncioTestCase):
     async def test_tools_exposed_and_photos_are_images(self) -> None:
         server = create_edit_server(_tools(FakeCutory()))
         async with Client(server) as client:
             names = sorted(tool.name for tool in (await client.list_tools()).tools)
-            self.assertEqual(names, ["cut_clip", "cut_photos", "edit_plan", "list_projects", "scene_pick_notes", "unused_scenes"])
+            self.assertEqual(names, ["cut_clip", "cut_photos", "edit_plan", "list_projects", "save_edit", "scene_pick_notes",
+                                     "undo_edit", "unused_scenes"])
             result = await client.call_tool("cut_photos", {"project_id": PROJECT, "cut_numbers": [1], "per_cut": 1})
         self.assertFalse(result.is_error)
         kinds = [block.type for block in result.content]

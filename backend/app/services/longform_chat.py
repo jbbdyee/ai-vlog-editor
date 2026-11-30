@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -1023,6 +1023,65 @@ def apply_finishing(session: Session, output_root: Path, project_id: UUID, wante
                              "no_change": False, "changed": put})
     save_chat(output_root, project_id, chat)
     return len(put)
+
+
+def tool_edit(session: Session, output_root: Path, project_id: UUID,
+              clips: Sequence[tuple[UUID, float, float]], effects: Mapping[str, object] | None, label: str) -> int:
+    """TODO 44-3: Claude Code saves a whole new plan (and, if given, the effects of some cuts) in one step.
+    One undo brings back both the plan and the effects from before. Not written to my taste log."""
+    inputs = load_inputs(session, output_root, project_id)
+    unknown = sorted({str(candidate_id) for candidate_id, _, _ in clips if candidate_id not in inputs.scenes})
+    if unknown:
+        raise ChatEditError("TOOL_EDIT_UNKNOWN_SCENE", f"없는 장면: {', '.join(unknown[:5])}")
+    cuts = []
+    for candidate_id, start, end in clips:
+        low, high = _bounds(inputs, Cut(candidate_id, float(start), float(end)))
+        start, end = max(low, float(start)), min(high, float(end))
+        if end - start < MIN_CUT_SECONDS:
+            raise ChatEditError("TOOL_EDIT_TOO_SHORT", f"{len(cuts) + 1}번째 컷이 {MIN_CUT_SECONDS:.0f}초보다 짧아요.")
+        cuts.append(Cut(candidate_id, round(start, 3), round(end, 3)))
+    if not cuts:
+        raise ChatEditError("REMAKE_EMPTY", "새 편집안에 넣을 장면이 없어요.")
+    kept = {str(cut.candidate_id) for cut in cuts}
+    before = cut_effects.load_effects(output_root, project_id)
+    after = {key: dict(value) for key, value in before.items()}
+    for key, value in (effects or {}).items():
+        if key not in kept:
+            raise ChatEditError("TOOL_EDIT_EFFECT_NOT_IN_PLAN", f"효과를 넣으려는 장면 {key}이 새 편집안에 없어요.")
+        merged = dict(after.get(key) or {})  # only the parts given change; null / [] takes that part out
+        for part in ("zoom", "texts", "sounds"):
+            if isinstance(value, dict) and part in value:
+                if value[part]:
+                    merged[part] = value[part]
+                else:
+                    merged.pop(part, None)
+        entry = cut_effects.clean_entry(merged)
+        if entry:
+            after[key] = entry
+        else:
+            after.pop(key, None)
+    chat = load_chat(output_root, project_id)
+    reply_id = _new_id()
+    label = " ".join(str(label or "Claude Code 고치기").split())[:80]
+    if inputs.cuts:
+        snapshot = _snapshot(inputs.cuts, label)
+        snapshot["marks"] = [reply_id]
+        snapshot["effects"] = before
+        chat["history"].append(snapshot)
+    _save_plan(session, project_id, cuts)
+    if after != before:
+        cut_effects.save_effects(output_root, project_id, after)
+    old = {cut.candidate_id: (index, cut.start, cut.end) for index, cut in enumerate(inputs.cuts)}
+    changed = [str(cut.candidate_id) for index, cut in enumerate(cuts)
+               if old.get(cut.candidate_id) != (index, cut.start, cut.end)
+               or before.get(str(cut.candidate_id)) != after.get(str(cut.candidate_id))]
+    total = sum(cut.length for cut in cuts)
+    chat["messages"].append({"id": reply_id, "role": "assistant", "engine": "claude-code", "at": _now(),
+                             "text": f"Claude Code가 고쳤어: {label} (컷 {len(cuts)}개, {clock(total)}). "
+                                     "마음에 안 들면 되돌리기를 눌러 줘.",
+                             "changed": changed})
+    save_chat(output_root, project_id, chat)
+    return len(cuts)
 
 
 def remake(session: Session, output_root: Path, project_id: UUID,

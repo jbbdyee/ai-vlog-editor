@@ -67,22 +67,28 @@ def load_effects(output_root: Path, project_id: UUID) -> dict[str, dict]:
         return {}
     out = {}
     for key, value in cuts.items():
-        if not isinstance(value, dict):
-            continue
-        entry: dict = {}
-        if value.get("zoom") in ZOOMS:
-            entry["zoom"] = value["zoom"]
-        items = value.get("texts") if isinstance(value.get("texts"), list) else []
-        texts = [item for item in (_clean_text_item(item) for item in items) if item][:MAX_TEXTS]
-        if texts:
-            entry["texts"] = texts
-        items = value.get("sounds") if isinstance(value.get("sounds"), list) else []
-        sounds = [item for item in (_clean_sound_item(item) for item in items) if item][:MAX_SOUNDS]
-        if sounds:
-            entry["sounds"] = sounds
+        entry = clean_entry(value)
         if entry:
             out[str(key)] = entry
     return out
+
+
+def clean_entry(value: object) -> dict:
+    """One cut's effects with anything odd left out (unknown zoom, text kind or sound name)."""
+    if not isinstance(value, dict):
+        return {}
+    entry: dict = {}
+    if value.get("zoom") in ZOOMS:
+        entry["zoom"] = value["zoom"]
+    items = value.get("texts") if isinstance(value.get("texts"), list) else []
+    texts = [item for item in (_clean_text_item(item) for item in items) if item][:MAX_TEXTS]
+    if texts:
+        entry["texts"] = texts
+    items = value.get("sounds") if isinstance(value.get("sounds"), list) else []
+    sounds = [item for item in (_clean_sound_item(item) for item in items) if item][:MAX_SOUNDS]
+    if sounds:
+        entry["sounds"] = sounds
+    return entry
 
 
 def _clean_text_item(item: object) -> dict | None:

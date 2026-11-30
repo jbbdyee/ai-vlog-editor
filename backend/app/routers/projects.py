@@ -1921,6 +1921,23 @@ async def remake_project_chat_edit(request: Request, project_id: UUID, payload: 
     return await _chat_work(request, project_id, work)
 
 
+class ChatToolEditRequest(BaseModel):
+    clips: list[ChatRemakeClip] = Field(min_length=1, max_length=400)
+    effects: dict[str, dict] | None = None  # candidate_id -> given parts of {"zoom", "texts", "sounds"}; null/[] = out
+    label: str = Field(default="Claude Code 고치기", max_length=200)
+
+
+@router.post("/{project_id}/chat-edit/tool-edit", response_model=ChatEditResponse)
+async def tool_edit_project_chat_edit(request: Request, project_id: UUID, payload: ChatToolEditRequest) -> ChatEditResponse:
+    """TODO 44-3: Claude Code's whole new plan (+ some cuts' effects); one undo puts both back. No AI call."""
+    clips = [(c.candidate_id, c.start_seconds, c.end_seconds) for c in payload.clips]
+
+    def work(session, root):
+        longform_chat.tool_edit(session, root, project_id, clips, payload.effects, payload.label)
+        return None
+    return await _chat_work(request, project_id, work)
+
+
 class ReelOptionItem(BaseModel):
     key: str
     label: str
