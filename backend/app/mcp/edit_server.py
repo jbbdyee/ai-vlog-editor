@@ -42,6 +42,9 @@ def create_edit_server(tools: CutoryEditTools) -> MCPServer[Any]:
     def scene_pick_notes(project_id: str) -> str:
         return _run(tools.scene_pick_notes, project_id)
 
+    def face_check(project_id: str, cut_numbers: list[int], unused_numbers: list[int] | None = None) -> str:
+        return _run(tools.face_check, project_id, cut_numbers, unused_numbers)
+
     def cut_photos(project_id: str, cut_numbers: list[int], per_cut: int = 2) -> list[Any]:
         items = _run(tools.cut_photos, project_id, cut_numbers, per_cut)
         return [Image(data=item.data, format="jpeg") if isinstance(item, Photo) else item for item in items]
@@ -66,6 +69,11 @@ def create_edit_server(tools: CutoryEditTools) -> MCPServer[Any]:
     server.add_tool(scene_pick_notes, name="scene_pick_notes", structured_output=False,
                     description=("저장된 Claude 장면 고르기 결과(TODO 43): 제목, 챕터, 장면마다 점수·무슨 일·이유, "
                                  "뺀 장면, 내 규칙. 읽기만 하며 Claude를 새로 부르지 않는다."))
+    server.add_tool(face_check, name="face_check", structured_output=False,
+                    description=("컷(cut_numbers)과 안 쓴 장면(unused_numbers) 안에서 다영 얼굴이 좋음·보통·별로·흐림·얼굴 없음인 "
+                                 "구간(원본 파일 안 초). 다영이 고른 얼굴 취향으로 배운 점수라 '별로·흐림'은 믿을 만한 빼기 후보, "
+                                 "'좋음'은 약한 참고. 내용이 중요한 컷은 얼굴보다 내용을 따른다. 한 번에 30개까지, 처음엔 컷마다 몇 초 걸리고 "
+                                 "그 뒤엔 저장된 결과를 쓴다. 편집안은 바꾸지 않는다."))
     server.add_tool(cut_photos, name="cut_photos", structured_output=False,
                     description=("컷 번호들의 사진(가로 320). per_cut 1~3장(1=가운데, 2=1/3·2/3, 3=앞·가운데·끝). "
                                  "한 번에 30컷까지."))

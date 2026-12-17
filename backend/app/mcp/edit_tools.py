@@ -22,6 +22,7 @@ from backend.app.mcp.edit_clips import ClipError, FfmpegClips, Loudness, new_run
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 BASE_URL_ENV = "CUTORY_EDIT_TOOLS_BASE_URL"
 MAX_PHOTO_CUTS = 30
+MAX_FACE_ITEMS = 30  # one look per half second: a 6-second cut takes about 1.5 s the first time, then it is kept
 MAX_PHOTOS_PER_CUT = 3
 MAX_CLIP_CUTS = 20
 ZOOMS = ("zoom", "push")
@@ -144,6 +145,28 @@ class CutoryEditTools:
         rules = data.get("rules") or []
         if rules:
             lines.append("\n내 규칙: " + " / ".join(rules))
+        return "\n".join(lines)
+
+    def face_check(self, project_id: str, cut_numbers: list[int], unused_numbers: list[int] | None = None) -> str:
+        """Where my face looks good / bad / blurry inside each cut (and unused scene), from my face taste."""
+        unused_numbers = list(unused_numbers or [])
+        if not cut_numbers and not unused_numbers:
+            raise EditToolError("볼 컷 번호나 안 쓴 장면 번호를 하나 이상 주세요.")
+        if len(cut_numbers) + len(unused_numbers) > MAX_FACE_ITEMS:
+            raise EditToolError(f"한 번에 {MAX_FACE_ITEMS}개까지 볼 수 있습니다. 나눠서 불러 주세요.")
+        room = self._json(f"/projects/{project_id}/chat-edit")
+        cuts = {cut["number"]: cut for cut in room.get("cuts", [])}
+        unused = {scene["number"]: scene for scene in room.get("unused", [])}
+        missing = [f"{n}" for n in cut_numbers if n not in cuts] + [f"안씀{n}" for n in unused_numbers if n not in unused]
+        if missing:
+            raise EditToolError(f"없는 번호: {', '.join(missing)}. edit_plan·unused_scenes로 번호를 다시 보세요.")
+        items = [(str(n), cuts[n]) for n in cut_numbers] + [(f"안씀{n}", unused[n]) for n in unused_numbers]
+        lines = ["번호 | 원본 파일 구간 | 얼굴 (원본 파일 안 초. 별로·흐림은 빼는 후보, 좋음은 참고만)"]
+        for label, item in items:
+            start, end = float(item["start_seconds"]), float(item["end_seconds"])
+            face = self._json(f"/projects/{project_id}/sources/{item['source_video_id']}/face",
+                              start=round(start, 3), end=round(end, 3))
+            lines.append(f"{label} | {_short_name(item['source_filename'])} {start:.1f}~{end:.1f}초 | {face['summary']}")
         return "\n".join(lines)
 
     def cut_photos(self, project_id: str, cut_numbers: list[int], per_cut: int = 2) -> list[Photo | str]:

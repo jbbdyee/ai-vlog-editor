@@ -206,6 +206,36 @@ def look_at_clip(video: Path, start: float, end: float, my_prints: np.ndarray, m
             for at, frame in read_frames(video, start, end, ffmpeg=ffmpeg, ffprobe=ffprobe)]
 
 
+def _grid(seconds: float) -> float:
+    return round(round(seconds / STEP_SECONDS) * STEP_SECONDS, 2)
+
+
+def cached_looks(cache_file: Path, video: Path, start: float, end: float, my_prints: np.ndarray,
+                 models: FaceModels, model: TasteModel, *, ffmpeg: str = "ffmpeg",
+                 ffprobe: str = "ffprobe") -> list[Look]:
+    """Looks on the half-second grid between start and end; a look made once is kept per source file
+    (outputs/projects/<id>/face_looks/<source_id>.json) until the taste is trained again."""
+    start, end = _grid(start), max(_grid(start) + STEP_SECONDS, _grid(end))
+    wanted = [round(start + i * STEP_SECONDS, 2) for i in range(int(round((end - start) / STEP_SECONDS)))]
+    known: dict[str, list] = {}
+    if cache_file.is_file():
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if data.get("trained_at") == model.trained_at:
+            known = data.get("looks", {})
+    missing = [t for t in wanted if f"{t:.2f}" not in known]
+    if missing:
+        for look in look_at_clip(video, missing[0], missing[-1] + STEP_SECONDS, my_prints, models, model,
+                                 ffmpeg=ffmpeg, ffprobe=ffprobe):
+            known[f"{_grid(look.at):.2f}"] = [look.grade, look.score, look.sharpness]
+        for t in missing:  # past the end of the file: nothing to see
+            known.setdefault(f"{t:.2f}", ["none", None, None])
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        temporary = cache_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"trained_at": model.trained_at, "looks": known}), encoding="utf-8")
+        temporary.replace(cache_file)
+    return [Look(t, *known[f"{t:.2f}"]) for t in wanted]
+
+
 # ---------- turning looks into words ----------
 
 def stretches(looks: Sequence[Look]) -> list[Stretch]:

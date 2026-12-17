@@ -40,7 +40,7 @@ from backend.app.services.project_reel import (ReelEditRefused, ReelOptions, Ree
                                               edit_reel_draft, unused_shots, job_state, reel_output_dir, render_job_state,
                                               saved_draft, start_reel_draft, start_reel_render, undo_reel_draft)
 from backend.app.services.reel_render import draft_fingerprint, saved_video
-from backend.app.services import claude_finishing, claude_scene_pick, cut_effects, edit_brain, edit_rules, face_mosaic, longform_captions, longform_chat, my_edit_compare, reel_text, reference_style, scene_thumbs, source_previews, taste_log
+from backend.app.services import claude_finishing, claude_scene_pick, cut_effects, edit_brain, edit_rules, face_mosaic, face_taste, longform_captions, longform_chat, my_edit_compare, reel_text, reference_style, scene_thumbs, source_previews, taste_log
 from backend.app.services.reel_modes import (AUTO_MODE, DEFAULT_PACE, DEFAULT_SHORT_SECONDS, MODE_BY_KEY, MODES, PACES,
                                              SHORT_LENGTHS)
 from backend.app.services.story_length import (LENGTH_OPTIONS, Moment, accept_minutes, fit_to_length, footage_seconds,
@@ -1889,6 +1889,47 @@ async def get_project_source_thumb(request: Request, project_id: UUID, source_id
     except scene_thumbs.ThumbError as error:
         raise HTTPException(status_code=500, detail={"code": "THUMB_FAILED"}) from error
     return FileResponse(thumb, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+class FaceLookItem(BaseModel):
+    at: float
+    grade: str
+    score: float | None = None
+    sharpness: float | None = None
+
+
+class FaceLooksResponse(BaseModel):
+    summary: str
+    looks: list[FaceLookItem]
+    trained_at: str
+
+
+@router.get("/{project_id}/sources/{source_id}/face", response_model=FaceLooksResponse)
+async def get_project_source_face(request: Request, project_id: UUID, source_id: UUID,
+                                  start: float = Query(ge=0, le=86400),
+                                  end: float = Query(gt=0, le=86400)) -> FaceLooksResponse:
+    """Face taste: where my face looks good / bad / blurry in one stretch of a source (looked at once, then kept)."""
+    if end <= start or end - start > 120:
+        raise HTTPException(status_code=422, detail={"code": "FACE_RANGE_INVALID", "message": "구간은 120초까지 볼 수 있습니다."})
+    storage = request.app.state.source_storage
+    if not isinstance(storage, LocalSourceStorage):
+        raise HTTPException(status_code=500, detail={"code": "SOURCE_STORAGE_UNAVAILABLE"})
+    path = await run_in_threadpool(_source_media_path, _session_factory(request), storage, project_id, source_id)
+    root = request.app.state.project_render_output_root
+    model = face_taste.load_model(_face_dir(request))
+    if model is None:
+        raise HTTPException(status_code=409, detail={"code": "FACE_TASTE_NOT_TRAINED",
+                                                     "message": "얼굴 취향을 아직 배우지 않았습니다."})
+    prints = face_mosaic.load_my_face(_face_dir(request)).prints
+    if prints is None:
+        raise HTTPException(status_code=422, detail={"code": "FACE_NOT_REGISTERED", "message": "내 얼굴 사진을 먼저 등록해 주세요."})
+    if not _face_models.available():
+        raise HTTPException(status_code=503, detail={"code": "FACE_MODEL_MISSING", "message": "얼굴 모델 파일이나 OpenCV가 없습니다."})
+    cache = Path(root) / str(project_id) / "face_looks" / f"{source_id.hex}.json"
+    looks = await run_in_threadpool(face_taste.cached_looks, cache, path, start, end, prints, _face_models, model,
+                                    ffmpeg=shutil.which("ffmpeg") or "ffmpeg", ffprobe=shutil.which("ffprobe") or "ffprobe")
+    return FaceLooksResponse(summary=face_taste.summary(looks), trained_at=model.trained_at,
+                             looks=[FaceLookItem(at=l.at, grade=l.grade, score=l.score, sharpness=l.sharpness) for l in looks])
 
 
 @router.post("/{project_id}/chat-edit/undo", response_model=ChatEditResponse)

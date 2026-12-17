@@ -98,6 +98,34 @@ class LookTest(unittest.TestCase):
         self.assertEqual(look.grade, "none")
 
 
+class CacheTest(unittest.TestCase):
+    def test_looks_once_then_reuses_until_trained_again(self):
+        calls = []
+
+        def fake_clip(video, start, end, prints, models, model, **kw):
+            calls.append((start, end))
+            count = int(round((end - start) / ft.STEP_SECONDS))
+            return [ft.Look(start + i * ft.STEP_SECONDS, "good", 1.5, 99.0) for i in range(count)]
+
+        original = ft.look_at_clip
+        ft.look_at_clip = fake_clip
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                cache = Path(folder) / "p" / "face_looks" / "s.json"
+                first = ft.cached_looks(cache, Path("v.mp4"), 10.1, 12.0, ME, None, _model())
+                self.assertEqual([l.at for l in first], [10.0, 10.5, 11.0, 11.5])
+                self.assertEqual(calls, [(10.0, 12.0)])
+                ft.cached_looks(cache, Path("v.mp4"), 10.5, 11.5, ME, None, _model())
+                self.assertEqual(len(calls), 1)  # all kept
+                ft.cached_looks(cache, Path("v.mp4"), 11.0, 13.0, ME, None, _model())
+                self.assertEqual(calls[-1], (12.0, 13.0))  # only the new part
+                retrained = ft.TasteModel(_model().weights, 0.0, 1.0, -1.0, 10, 5, "later")
+                ft.cached_looks(cache, Path("v.mp4"), 10.0, 11.0, ME, None, retrained)
+                self.assertEqual(calls[-1], (10.0, 11.0))
+        finally:
+            ft.look_at_clip = original
+
+
 class SummaryTest(unittest.TestCase):
     def test_stretches_and_summary(self):
         grades = ["bad", "bad", "good", "good", "good", "none", "blur"]

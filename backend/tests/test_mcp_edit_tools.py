@@ -74,6 +74,9 @@ class FakeCutory:
             return httpx.Response(200, json=PICK)
         if path in (f"/projects/{PROJECT}/sources/{SOURCE}/preview", f"/projects/{PROJECT}/sources/{NO_PREVIEW}/media"):
             return httpx.Response(200, content=b"video")
+        if path == f"/projects/{PROJECT}/sources/{SOURCE}/face":
+            start = float(request.url.params["start"])
+            return httpx.Response(200, json={"summary": f"좋음 {start:.1f}~{start + 1:.1f}초", "looks": [], "trained_at": "t"})
         if path == f"/projects/{PROJECT}/sources/{SOURCE}/thumb":
             return httpx.Response(200, content=JPEG, headers={"content-type": "image/jpeg"})
         return httpx.Response(404)
@@ -141,6 +144,19 @@ class EditToolsTests(TestCase):
         self.assertEqual({request.method for request in fake.requests}, {"GET"})
         pick_calls = [r for r in fake.requests if r.url.path.endswith("/scene-pick")]
         self.assertTrue(all("run" not in str(r.url.params) for r in pick_calls))
+
+    def test_face_check_lists_cuts_and_unused(self) -> None:
+        fake = FakeCutory()
+        text = _tools(fake).face_check(PROJECT, [2], [1])
+        lines = text.splitlines()
+        self.assertEqual(lines[1], "2 | 0788 20.0~26.0초 | 좋음 20.0~21.0초")
+        self.assertEqual(lines[2], "안씀1 | 0788 0.2~3.3초 | 좋음 0.2~1.2초")
+        faces = [r for r in fake.requests if r.url.path.endswith("/face")]
+        self.assertEqual([(r.url.params["start"], r.url.params["end"]) for r in faces], [("20.0", "26.0"), ("0.2", "3.3")])
+        with self.assertRaisesRegex(EditToolError, "없는 번호: 9, 안씀5"):
+            _tools(FakeCutory()).face_check(PROJECT, [9], [5])
+        with self.assertRaisesRegex(EditToolError, "하나 이상"):
+            _tools(FakeCutory()).face_check(PROJECT, [])
 
     def test_photo_moments_and_limits(self) -> None:
         fake = FakeCutory()
@@ -269,8 +285,8 @@ class EditServerProtocolTests(IsolatedAsyncioTestCase):
         server = create_edit_server(_tools(FakeCutory()))
         async with Client(server) as client:
             names = sorted(tool.name for tool in (await client.list_tools()).tools)
-            self.assertEqual(names, ["cut_clip", "cut_photos", "edit_plan", "list_projects", "save_edit", "scene_pick_notes",
-                                     "undo_edit", "unused_scenes"])
+            self.assertEqual(names, ["cut_clip", "cut_photos", "edit_plan", "face_check", "list_projects", "save_edit",
+                                     "scene_pick_notes", "undo_edit", "unused_scenes"])
             result = await client.call_tool("cut_photos", {"project_id": PROJECT, "cut_numbers": [1], "per_cut": 1})
         self.assertFalse(result.is_error)
         kinds = [block.type for block in result.content]
